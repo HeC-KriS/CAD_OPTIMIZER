@@ -50,3 +50,8 @@ htmlcov/
 
 # Environment variables
 .env
+
+# Generated solver outputs & meshes
+output/
+*.msh
+
