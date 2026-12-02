@@ -119,13 +119,19 @@ def load_cad_model(
     raw_path = filepath or file_path or cad_file_path or cad_filepath or path or "models/sample_bracket.step"
     resolved_path = raw_path
     if not os.path.exists(resolved_path):
-        candidate = os.path.join("models", filepath)
-        if os.path.exists(candidate):
-            resolved_path = candidate
+        candidates = [
+            os.path.join("models", raw_path),
+            os.path.join("models", os.path.basename(raw_path)),
+            os.path.join("examples/endcap", os.path.basename(raw_path)),
+        ]
+        for c in candidates:
+            if os.path.exists(c):
+                resolved_path = c
+                break
         else:
             return {
                 "status": "error",
-                "message": f"CAD file not found at '{filepath}' or '{candidate}'. Please verify the path.",
+                "message": f"CAD file not found at '{raw_path}'. Please verify the path.",
             }
 
     ext = os.path.splitext(resolved_path)[1].lower()
@@ -135,13 +141,37 @@ def load_cad_model(
             return _inspect_dxf(resolved_path)
         elif ext in (".step", ".stp"):
             return _inspect_step(resolved_path)
+        elif ext == ".stl":
+            return _inspect_stl(resolved_path)
         else:
             return {
                 "status": "error",
-                "message": f"Unsupported extension '{ext}'. Only DXF and STEP are supported.",
+                "message": f"Unsupported extension '{ext}'. Only DXF, STEP, and STL are supported.",
             }
     except Exception as e:
         return {"status": "error", "message": f"Failed to parse CAD file: {str(e)}"}
+
+
+def _inspect_stl(filepath: str) -> Dict[str, Any]:
+    """Inspects STL 3D geometry using trimesh."""
+    import trimesh
+    mesh = trimesh.load(filepath)
+    if isinstance(mesh, trimesh.Scene):
+        mesh = trimesh.util.concatenate(list(mesh.geometry.values()))
+    extents = [float(x) for x in mesh.extents]
+    file_size_mb = os.path.getsize(filepath) / (1024 * 1024)
+    return {
+        "status": "success",
+        "format": "STL",
+        "filepath": filepath,
+        "file_size_mb": round(file_size_mb, 2),
+        "estimated_envelope_mm": {"dx": round(extents[0], 2), "dy": round(extents[1], 2), "dz": round(extents[2], 2)},
+        "vertices": len(mesh.vertices),
+        "faces": len(mesh.faces),
+        "is_watertight": bool(mesh.is_watertight),
+        "volume_mm3": round(float(mesh.volume), 2) if mesh.is_volume else None,
+        "note": "STL geometry envelope ingested for FEA and manufacturing pipeline.",
+    }
 
 
 # Alias for backward compatibility

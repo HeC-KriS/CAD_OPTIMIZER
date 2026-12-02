@@ -14,7 +14,7 @@ import trimesh
 import trimesh.creation
 import trimesh.transformations
 from src.tools.cad import load_cad_model
-from src.tools.fea_pinn import run_fea_pinn_analysis
+from src.tools.fea import run_fea_analysis
 from src.tools.ntop import run_ntop_topology_optimization
 from src.tools.orientation import auto_orient_stl
 from src.tools.slicer import slice_stl_to_gcode
@@ -70,13 +70,17 @@ def run_manufacturing_pipeline_test(
         print(f"  • nTop Iteration {iteration} executed (Volume fraction: {current_vol})")
 
         # Step B: FEA Structural Analysis
-        fea_res = run_fea_pinn_analysis.invoke({
+        fea_res = run_fea_analysis.invoke({
             "model_filepath": ntop_res["output_file"],
             "iteration": iteration,
             "max_iterations": max_loop_limit,
             "target_fos": 1.5,
+            "load_magnitude_n": 500.0,
+            "load_target_face": "top_face",
+            "fixed_support_face": "bottom_face",
+            "material": "aluminium_6061_t6",
         })
-        fos = fea_res["placeholder_results"]["factor_of_safety"]
+        fos = fea_res.get("factor_of_safety") or fea_res.get("placeholder_results", {}).get("factor_of_safety")
         is_good = fea_res["is_good"]
         verdict = fea_res["verdict"]
 

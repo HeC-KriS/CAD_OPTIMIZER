@@ -11,9 +11,9 @@ load_dotenv()
 
 def get_required_env_model() -> str:
     """Retrieves the Ollama model name strictly from the environment/.env.
-    Defaults to 'qwen2.5-coder:3b' if not set.
+    Defaults to 'qwen2.5-coder:7b' if not set.
     """
-    model = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:3b")
+    model = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:7b")
     return model.strip()
 
 
@@ -41,8 +41,8 @@ class LLMConfig(BaseModel):
         description="Sampling temperature for deterministic tool execution",
     )
     num_ctx: int = Field(
-        default_factory=lambda: int(os.getenv("OLLAMA_NUM_CTX", "2048")),
-        description="Ollama context window size (optimized to 2048 to maximize GPU offloading)",
+        default_factory=lambda: int(os.getenv("OLLAMA_NUM_CTX", "4096")),
+        description="Ollama context window size (optimized to 4096 for multi-step agent reasoning)",
     )
     max_retries: int = Field(
         default_factory=lambda: int(os.getenv("MAX_RETRIES", "3")),

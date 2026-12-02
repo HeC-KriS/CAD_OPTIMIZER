@@ -1,0 +1,45 @@
+{
+  "job_id": "endcap_sfepy_01",
+  "input_model_path": "examples/endcap/endcap.stl",
+  "material": "aluminium_6061_t6",
+  "analysis_type": "static_linear",
+  "boundary_conditions": {
+    "fixed_regions": [
+      {
+        "type": "face",
+        "selector": "bottom_face",
+        "description": "Fixed mounting flange at bottom face (Z=0)"
+      }
+    ]
+  },
+  "loads": [
+    {
+      "type": "force",
+      "target": {
+        "type": "face",
+        "selector": "top_face"
+      },
+      "magnitude": 500,
+      "unit": "N",
+      "direction": [0, 0, -1],
+      "distribution": "face_distributed",
+      "description": "500 N downward compressive load on top face"
+    }
+  ],
+  "mesh_settings": {
+    "target_element_size": 2.5,
+    "second_order_elements": false
+  },
+  "safety_criteria": {
+    "required_safety_factor": 1.5,
+    "failure_criterion": "von_mises_yield"
+  },
+  "output_settings": {
+    "generate_json": true,
+    "generate_report": true,
+    "generate_visualization": true,
+    "save_mesh": true,
+    "save_solution": true
+  },
+  "output_dir": "output/endcap_test"
+}
