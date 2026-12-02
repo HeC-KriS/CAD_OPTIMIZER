@@ -11,7 +11,7 @@ import os
 import shutil
 import subprocess
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import trimesh
@@ -30,19 +30,22 @@ class HeadlessSlicerInput(BaseModel):
     filepath: Optional[str] = Field(default=None, description="Alias for stl_filepath.")
     file_path: Optional[str] = Field(default=None, description="Alias for stl_filepath.")
     input_path: Optional[str] = Field(default=None, description="Alias for stl_filepath.")
+    input_file: Optional[str] = Field(default=None, description="Alias for stl_filepath.")
     output_gcode_path: Optional[str] = Field(
         default=None,
         description="Destination path for the generated .gcode file. Defaults to '<name>.gcode'.",
     )
+    output_file: Optional[str] = Field(default=None, description="Alias for output_gcode_path.")
+    output_path: Optional[str] = Field(default=None, description="Alias for output_gcode_path.")
     layer_height_mm: Optional[float] = Field(
         default=0.2,
         ge=0.05,
         le=0.8,
         description="Slicing layer height in millimeters (e.g. 0.2).",
     )
-    fill_density: Optional[str] = Field(
+    fill_density: Optional[Union[str, float, int]] = Field(
         default="20%",
-        description="Infill density percentage (e.g. '15%', '20%', '100%').",
+        description="Infill density percentage (e.g. '15%', '20%', 0.2, 0.8).",
     )
     extra_args: Optional[List[str]] = Field(
         default=None,
@@ -366,9 +369,12 @@ def slice_stl_to_gcode(
     filepath: Optional[str] = None,
     file_path: Optional[str] = None,
     input_path: Optional[str] = None,
+    input_file: Optional[str] = None,
     output_gcode_path: Optional[str] = None,
+    output_file: Optional[str] = None,
+    output_path: Optional[str] = None,
     layer_height_mm: Optional[float] = 0.2,
-    fill_density: Optional[str] = "20%",
+    fill_density: Optional[Union[str, float, int]] = "20%",
     extra_args: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Executes slicing on the provided STL file, generating machine-ready G-code.
@@ -377,8 +383,19 @@ def slice_stl_to_gcode(
     high-precision geometric slicing engine to generate accurate layer contours,
     perimeters, and infill.
     """
-    os.makedirs("models", exist_ok=True)
-    raw_path = stl_filepath or filepath or file_path or input_path or "models/test_primitive_oriented.stl"
+    if isinstance(fill_density, (int, float)):
+        fill_density = f"{int(fill_density * 100 if fill_density <= 1.0 else fill_density)}%"
+    elif fill_density is None:
+        fill_density = "20%"
+
+    raw_path = (
+        stl_filepath
+        or filepath
+        or file_path
+        or input_path
+        or input_file
+        or "models/test_primitive_oriented.stl"
+    )
     resolved_stl = raw_path
     if not os.path.exists(resolved_stl):
         candidate = os.path.join("models", raw_path)
@@ -390,10 +407,13 @@ def slice_stl_to_gcode(
                 "message": f"STL file not found at '{raw_path}' or '{candidate}'",
             }
 
-    # Determine destination G-code path in models/ directory
-    if not output_gcode_path:
+    dest_gcode = output_gcode_path or output_file or output_path
+    if not dest_gcode:
+        target_dir = os.path.dirname(resolved_stl) or "models"
         base_name = os.path.splitext(os.path.basename(resolved_stl))[0]
-        output_gcode_path = os.path.join("models", f"{base_name}.gcode")
+        dest_gcode = os.path.join(target_dir, f"{base_name}.gcode")
+
+    output_gcode_path = dest_gcode
 
     slicer_binary = resolve_prusa_slicer_binary()
 

@@ -15,12 +15,13 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from langchain_core.callbacks import CallbackManagerForLLMRun
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import BaseTool
 from langchain_ollama import ChatOllama
 from pydantic import Field
 from src.logger import TerminalLogger
+from src.pipeline_state import extract_boundary_conditions_from_messages, parse_tool_payload
 
 # Regex matching <think>...</think> blocks across multiple lines
 THINK_REGEX = re.compile(r"<think>(.*?)</think>", flags=re.DOTALL | re.IGNORECASE)
@@ -108,17 +109,45 @@ def extract_all_tool_calls(text: str) -> List[Dict[str, Any]]:
     return tool_calls
 
 
+def extract_json_payload(text: str) -> Optional[Dict[str, Any]]:
+    """Legacy helper to extract first tool call payload from text."""
+    calls = extract_all_tool_calls(text)
+    return calls[0] if calls else None
+
+
 def extract_target_file(messages: Optional[List[BaseMessage]]) -> str:
     """Finds the CAD target file from conversation messages."""
     if not messages:
         return "models/sample_bracket.step"
 
+    # 1. Prioritize explicit file paths already passed to tools in message history
+    for msg in messages:
+        if isinstance(msg, AIMessage) and msg.tool_calls:
+            for tc in msg.tool_calls:
+                args = tc.get("args") or {}
+                for k in ("filepath", "cad_filepath", "model_filepath", "stl_filepath", "input_file"):
+                    val = args.get(k)
+                    if val and isinstance(val, str) and not val.endswith("_oriented.stl"):
+                        return val
+        if hasattr(msg, "name") and msg.name in ("load_cad_model", "run_ntop_topology_optimization", "run_fea_analysis"):
+            if isinstance(getattr(msg, "content", None), str):
+                try:
+                    data = json.loads(msg.content)
+                    if isinstance(data, dict):
+                        for k in ("filepath", "input_file", "output_file", "model_evaluated"):
+                            val = data.get(k)
+                            if val and isinstance(val, str) and not val.endswith("_oriented.stl"):
+                                return val
+                except Exception:
+                    pass
+
+    # 2. Extract from human messages
     for msg in messages:
         if isinstance(msg, HumanMessage) and isinstance(msg.content, str):
-            match = re.search(r"'(models/[^']+)'", msg.content)
+            match = re.search(r"'([^']+\.(?:step|stp|stl|dxf))'", msg.content, flags=re.IGNORECASE)
             if match:
                 return match.group(1).strip("'\"")
-            match = re.search(r"(models/[^\s'\"]+\.(?:step|stp|stl|dxf))", msg.content, flags=re.IGNORECASE)
+            match = re.search(r"((?:models/|examples/|[a-zA-Z0-9_\-\./]+)[^\s'\"]*\.(?:step|stp|stl|dxf))", msg.content, flags=re.IGNORECASE)
             if match:
                 return match.group(1).strip("'\"")
 
@@ -135,34 +164,30 @@ def determine_next_pipeline_call(
         return None
 
     target_file = extract_target_file(messages)
+    target_dir = os.path.dirname(target_file) or "models"
     base_name = os.path.splitext(os.path.basename(target_file))[0]
-    oriented_stl = f"models/{base_name}_oriented.stl"
+    oriented_stl = os.path.join(target_dir, f"{base_name}_oriented.stl")
 
-    tool_counts: Dict[str, int] = {}
+    success_counts: Dict[str, int] = {}
     last_fea_data: Dict[str, Any] = {}
 
     for msg in messages:
-        if hasattr(msg, "name") and msg.name:
-            tool_counts[msg.name] = tool_counts.get(msg.name, 0) + 1
-            if msg.name == "run_fea_pinn_analysis" and isinstance(getattr(msg, "content", None), str):
-                try:
-                    parsed = json.loads(msg.content)
-                    if isinstance(parsed, dict):
-                        last_fea_data = parsed
-                except Exception:
-                    pass
-        elif isinstance(msg, AIMessage) and msg.tool_calls:
-            for tc in msg.tool_calls:
-                tc_name = tc.get("name")
-                if tc_name:
-                    tool_counts[tc_name] = tool_counts.get(tc_name, 0) + 1
+        if isinstance(msg, ToolMessage) and msg.name:
+            parsed = parse_tool_payload(getattr(msg, "content", None))
+            is_ok = parsed.get("status", "success") == "success"
+            if is_ok:
+                success_counts[msg.name] = success_counts.get(msg.name, 0) + 1
+            if msg.name == "auto_orient_stl" and is_ok and parsed.get("output_filepath"):
+                oriented_stl = parsed["output_filepath"]
+            elif msg.name in ("run_fea_analysis", "run_fea_pinn_analysis") and is_ok:
+                last_fea_data = parsed
 
-    # 1. If slicing already ran, the manufacturing pipeline is finished -> Allow final text summary!
-    if tool_counts.get("slice_stl_to_gcode", 0) > 0:
+    # 1. If slicing already succeeded, the manufacturing pipeline is finished.
+    if success_counts.get("slice_stl_to_gcode", 0) > 0:
         return None
 
-    # 2. If auto_orient_stl ran, next MUST be slice_stl_to_gcode
-    if tool_counts.get("auto_orient_stl", 0) > 0:
+    # 2. If auto_orient_stl succeeded, next MUST be slice_stl_to_gcode.
+    if success_counts.get("auto_orient_stl", 0) > 0:
         return {
             "name": "slice_stl_to_gcode",
             "arguments": {
@@ -172,60 +197,76 @@ def determine_next_pipeline_call(
             },
         }
 
-    # 3. If FEA ran:
-    if tool_counts.get("run_fea_pinn_analysis", 0) > 0:
-        fea_good = last_fea_data.get("is_good", False)
-        fea_iter = last_fea_data.get("iteration", tool_counts.get("run_fea_pinn_analysis", 1))
-        max_iter = last_fea_data.get("max_iterations", 3)
+    bcs = extract_boundary_conditions_from_messages(messages)
+    ntop_count = success_counts.get("run_ntop_topology_optimization", 0)
+    fea_count = success_counts.get("run_fea_analysis", 0) + success_counts.get("run_fea_pinn_analysis", 0)
 
-        # If not compliant and loop limit not reached -> Re-run nTop with higher volume fraction
-        if not fea_good and fea_iter < max_iter:
-            next_iter = fea_iter + 1
-            new_vol = round(0.22 + 0.08 * fea_iter, 2)
-            return {
-                "name": "run_ntop_topology_optimization",
-                "arguments": {
-                    "cad_filepath": target_file,
-                    "target_volume_fraction": new_vol,
-                    "iteration": next_iter,
-                    "max_iterations": max_iter,
-                },
-            }
-        else:
-            # Compliant or loop limit reached -> Advance to auto-orientation
-            return {
-                "name": "auto_orient_stl",
-                "arguments": {
-                    "stl_filepath": target_file,
-                    "overhang_angle_deg": 45.0,
-                },
-            }
+    # 3. If an nTop step completed more recently than FEA, run FEA for that iteration.
+    if ntop_count > fea_count:
+        if not bcs["is_complete"]:
+            # Genuinely missing or ambiguous boundary conditions: let agent ask user.
+            return None
 
-    # 4. If nTop ran, next MUST be FEA analysis
-    if tool_counts.get("run_ntop_topology_optimization", 0) > 0:
-        current_iter = tool_counts.get("run_ntop_topology_optimization", 1)
         return {
-            "name": "run_fea_pinn_analysis",
+            "name": "run_fea_analysis",
             "arguments": {
                 "model_filepath": target_file,
-                "iteration": current_iter,
-                "target_fos": 1.5,
-            },
-        }
-
-    # 5. If load_cad_model ran, next MUST be nTop iteration 1
-    if tool_counts.get("load_cad_model", 0) > 0:
-        return {
-            "name": "run_ntop_topology_optimization",
-            "arguments": {
-                "cad_filepath": target_file,
-                "target_volume_fraction": 0.3,
-                "iteration": 1,
+                "material": bcs["material"],
+                "load_magnitude_n": bcs["load_magnitude_n"],
+                "load_direction": bcs["load_direction"] or [0.0, 0.0, -1.0],
+                "load_target_face": bcs["load_target_face"],
+                "fixed_support_face": bcs["fixed_support_face"],
+                "target_fos": bcs["target_fos"] if bcs["target_fos"] is not None else 1.5,
+                "iteration": ntop_count,
                 "max_iterations": 3,
             },
         }
 
-    # 6. Initial step: load_cad_model
+    # 4. If FEA ran and completed for the current iteration, loop back to nTop or advance.
+    if fea_count > 0:
+        fea_good = last_fea_data.get("is_good", False)
+        fea_iter = last_fea_data.get("iteration", fea_count)
+        max_iter = last_fea_data.get("max_iterations", 3)
+
+        if not fea_good and fea_iter < max_iter:
+            next_iter = fea_iter + 1
+            new_vol = round(0.22 + 0.08 * fea_iter, 2)
+            ntop_args: Dict[str, Any] = {
+                "cad_filepath": target_file,
+                "target_volume_fraction": new_vol,
+                "iteration": next_iter,
+                "max_iterations": max_iter,
+            }
+            if bcs.get("material"):
+                ntop_args["material"] = bcs["material"]
+            return {
+                "name": "run_ntop_topology_optimization",
+                "arguments": ntop_args,
+            }
+        return {
+            "name": "auto_orient_stl",
+            "arguments": {
+                "stl_filepath": target_file,
+                "overhang_angle_deg": 45.0,
+            },
+        }
+
+    # 5. If load_cad_model ran, next MUST be nTop iteration 1.
+    if success_counts.get("load_cad_model", 0) > 0:
+        ntop_args = {
+            "cad_filepath": target_file,
+            "target_volume_fraction": 0.3,
+            "iteration": 1,
+            "max_iterations": 3,
+        }
+        if bcs.get("material"):
+            ntop_args["material"] = bcs["material"]
+        return {
+            "name": "run_ntop_topology_optimization",
+            "arguments": ntop_args,
+        }
+
+    # 6. Initial step: load_cad_model.
     return {
         "name": "load_cad_model",
         "arguments": {
@@ -246,7 +287,7 @@ def sanitize_ai_message(
     """
     raw_content = message.content if isinstance(message.content, str) else ""
 
-    if is_thinking_model:
+    if is_thinking_model or "<think>" in raw_content:
         clean_content, thought_content = strip_think_tags(raw_content)
         if thought_content:
             TerminalLogger.thought(thought_content)
@@ -307,27 +348,117 @@ def sanitize_ai_message(
                 )
 
         if not parsed_calls and messages:
-            # Model generated conversational text before pipeline was finished
-            fallback = determine_next_pipeline_call(messages)
-            if fallback:
-                call_id = f"call_{uuid.uuid4().hex[:8]}"
-                parsed_calls.append(
-                    {
-                        "name": fallback["name"],
-                        "args": fallback["arguments"],
-                        "id": call_id,
-                        "type": "tool_call",
-                    }
+            bcs = extract_boundary_conditions_from_messages(messages)
+            fea_done = any(
+                (isinstance(m, ToolMessage) and m.name in ("run_fea_analysis", "run_fea_pinn_analysis"))
+                or (isinstance(m, AIMessage) and any(tc.get("name") in ("run_fea_analysis", "run_fea_pinn_analysis") for tc in (m.tool_calls or [])))
+                for m in messages
+            )
+
+            # Only pause for user clarification when FEA has not run yet AND required BCs
+            # are genuinely missing or ambiguous in the conversation.
+            raw_text = getattr(message, "content", "") or ""
+            is_asking_question = (
+                not fea_done
+                and not bcs["is_complete"]
+                and (
+                    "?" in raw_text
+                    or any(
+                        k in raw_text.lower()
+                        for k in (
+                            "please provide",
+                            "please specify",
+                            "what load",
+                            "which face",
+                            "what material",
+                            "what is the target",
+                            "clarify",
+                            "could you provide",
+                            "enter your",
+                            "load magnitude",
+                            "support face",
+                            "boundary condition",
+                            "applied load",
+                            "specify the",
+                            "operating force",
+                        )
+                    )
                 )
-                TerminalLogger.info(
-                    f"[Auto-Recovery] Reasoning model provided plan without tool command; "
-                    f"advancing pipeline to active stage '{fallback['name']}'..."
-                )
+            )
+            if not is_asking_question:
+                fallback = determine_next_pipeline_call(messages)
+                if fallback:
+                    call_id = f"call_{uuid.uuid4().hex[:8]}"
+                    parsed_calls.append(
+                        {
+                            "name": fallback["name"],
+                            "args": fallback["arguments"],
+                            "id": call_id,
+                            "type": "tool_call",
+                        }
+                    )
+                    TerminalLogger.info(
+                        f"[Auto-Recovery] Advancing pipeline to active stage '{fallback['name']}'..."
+                    )
 
         if parsed_calls:
             # Enforce single tool execution per turn so subsequent steps observe real file paths
             message.tool_calls = [parsed_calls[0]]
             message.content = ""
+
+    if message.tool_calls and messages:
+        first_call = dict(message.tool_calls[0])
+        bcs = extract_boundary_conditions_from_messages(messages)
+        args = dict(first_call.get("args") or {})
+        if first_call.get("name") in ("run_fea_analysis", "run_fea_pinn_analysis"):
+            ntop_count = sum(
+                1 for m in messages
+                if isinstance(m, ToolMessage)
+                and m.name == "run_ntop_topology_optimization"
+                and parse_tool_payload(getattr(m, "content", None)).get("status", "success") == "success"
+            )
+            fea_count = sum(
+                1 for m in messages
+                if isinstance(m, ToolMessage)
+                and m.name in ("run_fea_analysis", "run_fea_pinn_analysis")
+                and parse_tool_payload(getattr(m, "content", None)).get("status", "success") == "success"
+            )
+            if ntop_count <= fea_count:
+                next_iter = fea_count + 1
+                target_file = extract_target_file(messages)
+                ntop_args: Dict[str, Any] = {
+                    "cad_filepath": target_file,
+                    "target_volume_fraction": round(0.3 if next_iter == 1 else 0.22 + 0.08 * (next_iter - 1), 2),
+                    "iteration": next_iter,
+                    "max_iterations": 3,
+                }
+                if bcs.get("material"):
+                    ntop_args["material"] = bcs["material"]
+                first_call = {
+                    "name": "run_ntop_topology_optimization",
+                    "args": ntop_args,
+                    "id": first_call.get("id") or f"call_{uuid.uuid4().hex[:8]}",
+                    "type": "tool_call",
+                }
+                TerminalLogger.info(
+                    f"[Pipeline Order] Enforcing 'run_ntop_topology_optimization' (iteration {next_iter}) before FEA..."
+                )
+            else:
+                # Carry user-specified BCs across nTop -> FEA iterations so 7B models cannot drop or swap them
+                for k in ("material", "load_magnitude_n", "load_direction", "load_target_face", "fixed_support_face", "target_fos"):
+                    if bcs.get(k) is not None:
+                        args[k] = bcs[k]
+                if args.get("load_direction") is None:
+                    args["load_direction"] = [0.0, 0.0, -1.0]
+                if args.get("target_fos") is None:
+                    args["target_fos"] = 1.5
+                args.setdefault("iteration", ntop_count)
+                first_call["args"] = args
+        elif first_call.get("name") == "run_ntop_topology_optimization":
+            if bcs.get("material") and (not args.get("material") or args.get("material") == "Ti-6Al-4V"):
+                args["material"] = bcs["material"]
+            first_call["args"] = args
+        message.tool_calls = [first_call]
 
     return message
 
@@ -338,14 +469,16 @@ def format_tool_instructions(tools: Sequence[Any], is_thinking: bool = False) ->
         header_lines = [
             "\n### Available Tools:",
             "Reason briefly in <think>...</think> (under 40 words, max 2 sentences).",
-            "Immediately after </think>, output EXACTLY ONE JSON tool command:",
+            "CRITICAL: First check the user query for boundary conditions (material, load magnitude, direction, loaded face, fixed support face, target FoS). If already specified, pass them directly to run_fea_analysis without asking the user. ONLY output a plain-text question outside <think> (with no JSON) if required parameters are genuinely missing or ambiguous.",
+            "When ready to execute a tool, output EXACTLY ONE JSON tool command:",
             '```json\n{"name": "<tool_name>", "arguments": {<args>}}\n```',
             "Tools available for invocation:",
         ]
     else:
         header_lines = [
             "\n### Available Tools:",
-            "In each step, output EXACTLY ONE JSON tool command:",
+            "CRITICAL: First check the user query for boundary conditions (material, load magnitude, direction, loaded face, fixed support face, target FoS). If already specified, pass them directly to run_fea_analysis without asking the user. ONLY output a plain-text question (with no JSON) if required parameters are genuinely missing or ambiguous.",
+            "In each step where a tool is ready to execute, output EXACTLY ONE JSON tool command:",
             '```json\n{"name": "<tool_name>", "arguments": {<args>}}\n```',
             "Tools available for invocation:",
         ]
@@ -359,12 +492,17 @@ def format_tool_instructions(tools: Sequence[Any], is_thinking: bool = False) ->
             args_keys = list(t.args.keys())
         elif hasattr(t, "args_schema") and t.args_schema:
             try:
-                args_keys = list(t.args_schema.model_json_schema().get("properties", {}).keys())
+                props = t.args_schema.model_json_schema().get("properties", {})
+                for k, v in props.items():
+                    if "enum" in v:
+                        args_keys.append(f"{k} [enum: {'/'.join(v['enum'])}]")
+                    else:
+                        args_keys.append(k)
             except Exception:
                 pass
         lines.append(f"• {name}({', '.join(args_keys)}): {desc}")
 
-    lines.append("Stop immediately after outputting one JSON command.")
+    lines.append("Stop immediately after outputting one JSON command or asking your question.")
     return "\n".join(lines)
 
 
@@ -376,7 +514,7 @@ class LocalLLMChatOllama(ChatOllama):
 
     bound_tool_defs: List[Any] = Field(default_factory=list)
     max_retries: int = Field(default=3)
-    num_ctx: int = Field(default=2048)
+    num_ctx: int = Field(default=4096)
     is_thinking_model: bool = Field(default=False)
 
     def bind_tools(
@@ -388,7 +526,7 @@ class LocalLLMChatOllama(ChatOllama):
             model=self.model,
             base_url=self.base_url,
             temperature=self.temperature,
-            num_ctx=getattr(self, "num_ctx", 2048),
+            num_ctx=getattr(self, "num_ctx", 4096),
             max_retries=getattr(self, "max_retries", 3),
             is_thinking_model=getattr(self, "is_thinking_model", False),
             bound_tool_defs=list(tools),

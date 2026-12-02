@@ -140,7 +140,10 @@ def generate_tetrahedral_mesh(
         ) from exc
 
     logger.info("Initializing Gmsh for 3D tetrahedral meshing (target size=%.2f mm)...", settings.target_element_size)
-    gmsh.initialize()
+    if not gmsh.is_initialized():
+        gmsh.initialize(interruptible=False)
+    else:
+        gmsh.clear()
     try:
         gmsh.option.setNumber("General.Terminal", 0)
         gmsh.model.add("fea_volume")

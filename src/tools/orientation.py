@@ -25,10 +25,15 @@ class AutoOrientationInput(BaseModel):
     filepath: Optional[str] = Field(default=None, description="Alias for stl_filepath.")
     file_path: Optional[str] = Field(default=None, description="Alias for stl_filepath.")
     input_path: Optional[str] = Field(default=None, description="Alias for stl_filepath.")
+    input_file: Optional[str] = Field(default=None, description="Alias for stl_filepath.")
+    cad_filepath: Optional[str] = Field(default=None, description="Alias for stl_filepath.")
+    model_filepath: Optional[str] = Field(default=None, description="Alias for stl_filepath.")
     output_filepath: Optional[str] = Field(
         default=None,
         description="Optional destination path for the oriented STL. Defaults to '<name>_oriented.stl'.",
     )
+    output_file: Optional[str] = Field(default=None, description="Alias for output_filepath.")
+    output_path: Optional[str] = Field(default=None, description="Alias for output_filepath.")
     overhang_angle_deg: float = Field(
         default=45.0,
         ge=10.0,
@@ -171,14 +176,28 @@ def auto_orient_stl(
     filepath: Optional[str] = None,
     file_path: Optional[str] = None,
     input_path: Optional[str] = None,
+    input_file: Optional[str] = None,
+    cad_filepath: Optional[str] = None,
+    model_filepath: Optional[str] = None,
     output_filepath: Optional[str] = None,
+    output_file: Optional[str] = None,
+    output_path: Optional[str] = None,
     overhang_angle_deg: float = 45.0,
 ) -> Dict[str, Any]:
     """Loads an STL or converts a STEP CAD file, computes the optimal build
     orientation to minimize Z-height and overhang structures using convex hull
     facet analysis, applies the transformation, and exports the oriented STL.
     """
-    raw_path = stl_filepath or filepath or file_path or input_path or "models/sample_bracket.step"
+    raw_path = (
+        stl_filepath
+        or filepath
+        or file_path
+        or input_path
+        or input_file
+        or cad_filepath
+        or model_filepath
+        or "models/sample_bracket.step"
+    )
     target_path = raw_path
     if not os.path.exists(target_path):
         candidate = os.path.join("models", raw_path)
@@ -205,13 +224,16 @@ def auto_orient_stl(
         oriented_mesh = mesh.copy()
         oriented_mesh.apply_transform(transform_mat)
 
-        if not output_filepath:
+        out_dest = output_filepath or output_file or output_path
+        if not out_dest:
+            target_dir = os.path.dirname(resolved_stl) or "models"
             base_name = os.path.splitext(os.path.basename(resolved_stl))[0]
             if base_name.endswith("_converted"):
                 base_name = base_name[:-10]
-            output_filepath = os.path.join("models", f"{base_name}_oriented.stl")
+            out_dest = os.path.join(target_dir, f"{base_name}_oriented.stl")
 
-        oriented_mesh.export(output_filepath)
+        os.makedirs(os.path.dirname(os.path.abspath(out_dest)), exist_ok=True)
+        oriented_mesh.export(out_dest)
 
         oriented_extents = oriented_mesh.extents.tolist()
         oriented_z_height = round(float(oriented_extents[2]), 2)
@@ -219,9 +241,9 @@ def auto_orient_stl(
 
         result = {
             "status": "success",
-            "input_filepath": stl_filepath,
+            "input_filepath": raw_path,
             "resolved_stl_mesh": resolved_stl,
-            "output_filepath": output_filepath,
+            "output_filepath": out_dest,
             "original_dimensions_xyz_mm": [round(v, 2) for v in original_extents],
             "oriented_dimensions_xyz_mm": [round(v, 2) for v in oriented_extents],
             "original_z_height_mm": original_z_height,
@@ -233,7 +255,7 @@ def auto_orient_stl(
 
         TerminalLogger.info(
             f"Auto-Orientation complete: Z-height {original_z_height}mm -> {oriented_z_height}mm "
-            f"({z_reduction_pct}% reduction). Exported to '{output_filepath}'."
+            f"({z_reduction_pct}% reduction). Exported to '{out_dest}'."
         )
         return result
 

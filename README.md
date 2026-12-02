@@ -29,7 +29,7 @@ ntop_optim/
 │       ├── __init__.py         # Manufacturing tools registry
 │       ├── cad.py              # Stage 1: Ingest CAD model (auto-resolves models/)
 │       ├── ntop.py             # Stage 2/3: nTop topology optimization (closed-loop iteration support)
-│       ├── fea_pinn.py         # Stage 2/3: FEA structural validation (feedback loop driver)
+│       ├── fea.py              # Stage 2/3: FEA structural validation (feedback loop driver)
 │       ├── orientation.py      # Stage 4: Trimesh convex hull auto-orientation (in models/)
 │       └── slicer.py           # Stage 5: Headless PrusaSlicer & Built-in Geometric Slicer engine
 ├── tests/

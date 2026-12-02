@@ -21,7 +21,7 @@ ntop_optim/
 │   ├── tools/                      # Agent tool implementations
 │   │   ├── cad.py                  # STEP/STL model ingestion & bounding box
 │   │   ├── ntop.py                 # Topology optimization (mocked/lightweighting loop)
-│   │   ├── fea_pinn.py             # Agent FEA / PINN analysis tool wrapper
+│   │   ├── fea.py                  # Agent FEA analysis tool wrapper (SfePy + Gmsh)
 │   │   ├── orientation.py          # Trimesh convex hull print orientation
 │   │   └── slicer.py               # Headless PrusaSlicer & geometric slicing engine
 │   └── services/

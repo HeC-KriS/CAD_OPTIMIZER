@@ -112,15 +112,29 @@ class TerminalLogger:
     @classmethod
     def _is_placeholder(cls, output: Any) -> bool:
         """Determines if the output originated from a placeholder stage."""
+        if isinstance(output, str):
+            try:
+                parsed = json.loads(output)
+                if isinstance(parsed, dict):
+                    output = parsed
+            except Exception:
+                pass
+
         if isinstance(output, dict):
             if output.get("is_placeholder") is True:
                 return True
+            if output.get("is_placeholder") is False:
+                return False
             if "PLACEHOLDER" in str(output.get("execution_mode", "")).upper():
                 return True
             if "PLACEHOLDER" in str(output.get("stage", "")).upper():
                 return True
-        elif isinstance(output, str):
-            if "PLACEHOLDER" in output.upper():
+            return False
+
+        if isinstance(output, str):
+            if "IS_PLACEHOLDER\": FALSE" in output.upper() or "'IS_PLACEHOLDER': FALSE" in output.upper():
+                return False
+            if "PLACEHOLDER OUTPUT" in output.upper():
                 return True
         return False
 

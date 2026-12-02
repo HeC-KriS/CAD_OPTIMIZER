@@ -94,10 +94,10 @@ def main():
         sys.exit(1)
 
     # Determine execution query based on --file_path
+    file_target = args.file_path
     if args.query:
-        query = args.query
+        query = f"Target CAD model file: '{file_target}'. {args.query}"
     else:
-        file_target = args.file_path
         query = (
             f"Execute the closed-loop manufacturing pipeline on '{file_target}'. "
             f"Do not just explain the steps: actively invoke the tools starting with 'load_cad_model'."
