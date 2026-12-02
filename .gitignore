@@ -51,7 +51,14 @@ htmlcov/
 # Environment variables
 .env
 
-# Generated solver outputs & meshes
+# Generated solver outputs, meshes, and model files
 output/
 *.msh
+*.vtk
+*.gcode
+*.stl
+*.step
+*.stp
+*.dxf
+*.obj
 
