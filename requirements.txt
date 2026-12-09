@@ -25,8 +25,9 @@ sfepy>=2026.0
 gmsh>=4.15.0
 meshio>=5.3.0
 
-# 3D Visualization & Post-Processing (Headless/Off-screen)
+# 3D Visualization & Post-Processing (Headless/Off-screen & Web)
 pyvista>=0.40.0
+trame-pyvista>=0.3.0
 vtk>=9.0.0
 
 # Testing
