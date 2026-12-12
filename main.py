@@ -17,8 +17,8 @@ def parse_args() -> argparse.Namespace:
         "--file-path",
         "--file",
         type=str,
-        default="models/sample_bracket.step",
-        help="Path to the target CAD model file (.step, .dxf, .stl). Defaults to 'models/sample_bracket.step'",
+        default="models/endcap_tool.step",
+        help="Path to the target CAD model file (.step, .dxf, .stl). Defaults to 'models/endcap_tool.step'",
     )
     parser.add_argument(
         "--model",
@@ -57,11 +57,48 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Custom pipeline instruction for the agent. If omitted, uses default closed-loop query for --file_path.",
     )
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="agent",
+        choices=("agent", "intelligent", "topology-only", "CAD_ANALYSIS_ONLY"),
+        help="Execution mode: 'agent' (LLM ReAct), 'intelligent' (full closed-loop pyMOTO+SfePy), 'topology-only', or 'CAD_ANALYSIS_ONLY'.",
+    )
+    parser.add_argument("--volfrac", type=float, default=0.88, help="Designable region target volume fraction.")
+    parser.add_argument("--total-retention", type=float, default=0.95, help="Total component volume retention target (0.85..0.98).")
+    parser.add_argument("--target-fos", type=float, default=2.0, help="Required Factor of Safety.")
+    parser.add_argument("--voxel-size", type=float, default=1.4, help="pyMOTO voxel resolution in mm.")
+    parser.add_argument("--radial-expansion", type=float, default=0.0, help="Expanded radial envelope allowance in mm (0.0 for conservative).")
+    parser.add_argument("--max-cycles", type=int, default=3, help="Maximum outer optimization-FEA feedback cycles.")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+
+    if args.mode == "CAD_ANALYSIS_ONLY":
+        from src.services.cad_analysis.run_analysis import run_cad_analysis
+
+        res = run_cad_analysis(input_path=args.file_path)
+        print(f"\n[CAD_ANALYSIS_ONLY] Completed: {res['reports']['cad_analysis_report_md']}")
+        print(f"                    Validation: {res['validation']['all_checks_passed']}")
+        return
+
+    if args.mode in ("intelligent", "topology-only"):
+        from src.tools.closed_loop_pipeline import run_intelligent_topology_pipeline
+
+        res = run_intelligent_topology_pipeline(
+            cad_path=args.file_path,
+            target_fos=args.target_fos,
+            initial_volfrac=args.volfrac,
+            total_retention_target=args.total_retention if args.radial_expansion <= 0.0 else None,
+            voxel_size_mm=args.voxel_size,
+            radial_expansion_mm=args.radial_expansion,
+            max_outer_cycles=1 if args.mode == "topology-only" else args.max_cycles,
+        )
+        print(f"\n[Done] Run Directory: {res['run_dir']}")
+        print(f"       Gate Status  : {res['final_acceptance_gate']['status']} (Termination: {res['outer_termination_reason']})")
+        return
 
     try:
         from src.agent import run_agent

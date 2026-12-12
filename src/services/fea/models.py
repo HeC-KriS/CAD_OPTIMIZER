@@ -84,8 +84,11 @@ class FEAResult(BaseModel):
     """Full structured output of a single SfePy FEA analysis job."""
     job_id: str
     input_model_path: str
+    geometry_sha256: Optional[str] = None
+    config_fingerprint: Optional[str] = None
     material_name: str
     analysis_type: str = "static_linear"
+    boundary_conditions_provisional: bool = False
     timestamp: str = PydanticField(
         default_factory=lambda: datetime.datetime.now().isoformat(timespec="seconds")
     )

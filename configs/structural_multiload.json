@@ -1,0 +1,33 @@
+{
+  "formulation": "multi_load",
+  "material_model": "SIMP",
+  "optimizer": "MMA",
+  "simp_penalty": 3.0,
+  "use_continuation": true,
+  "continuation_steps": 3,
+  "filter_type": "active_domain",
+  "filter_radius": 4.5,
+  "voxel_size": 3.0,
+  "target_volfrac": 0.35,
+  "applied_load_n": 5000.0,
+  "load_direction": [0.0, 0.0, -1.0],
+  "multi_loads": [
+    {
+      "direction": [0.0, 0.0, -1.0],
+      "magnitude_n": 5000.0,
+      "weight": 0.65
+    },
+    {
+      "direction": [1.0, 0.0, 0.0],
+      "magnitude_n": 1750.0,
+      "weight": 0.35
+    }
+  ],
+  "material_name": "Ti-6Al-4V",
+  "e_modulus": 110000.0,
+  "poisson_ratio": 0.34,
+  "yield_strength": 880.0,
+  "max_solver_iterations": 30,
+  "move_limit": 0.1,
+  "convergence_tol": 0.0001
+}

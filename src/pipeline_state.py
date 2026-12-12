@@ -9,17 +9,8 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
-from src.services.fea.loads import _FORCE_UNITS
+from src.common.constants import FDM_MATERIALS, FORCE_UNITS as _FORCE_UNITS, NON_FDM_MATERIALS
 from src.services.fea.materials import MATERIAL_LIBRARY, _ALIASES
-
-NON_FDM_MATERIALS = {
-    "aluminium_6061_t6",
-    "steel_1045",
-    "stainless_304",
-    "titanium_ti6al4v",
-}
-
-FDM_MATERIALS = {"pla", "petg", "abs", "nylon"}
 
 _FACE_CANONICAL = {
     "top": "top_face",
@@ -343,14 +334,16 @@ def record_tool_result(
             state["cad"] = {"inputs": inputs, "output": output}
         return
 
-    if tool_name == "run_ntop_topology_optimization":
+    if tool_name in ("run_ntop_topology_optimization", "run_pymoto_topology_optimization"):
         iter_num = int(output.get("iteration") or inputs.get("iteration") or (len(state["iterations"]) + 1))
         entry = _get_or_create_iteration(state, iter_num)
+        is_pymoto = tool_name == "run_pymoto_topology_optimization"
         entry["ntop"] = {
             "inputs": inputs,
             "output": output,
-            "mode": _detect_ntop_mode(output),
-            "stage": output.get("stage", "nTop Topology Optimization"),
+            "mode": "live" if is_pymoto else _detect_ntop_mode(output),
+            "engine": "pyMOTO" if is_pymoto else "nTop",
+            "stage": output.get("stage", "pyMOTO 3D Topology Optimization" if is_pymoto else "nTop Topology Optimization"),
         }
         return
 
@@ -448,10 +441,23 @@ def format_pipeline_summary(state: Dict[str, Any]) -> str:
         lines.append(f"   Iteration {iter_num}:")
         if ntop_out:
             mode_label = "Mock Mode" if ntop.get("mode") == "mock" else "Live Mode"
+            engine_label = ntop.get("engine", "nTop")
             stage_str = ntop.get("stage") or ntop_out.get("stage", "N/A")
-            vol_frac = ntop_out.get("target_volume_fraction", ntop_in.get("target_volume_fraction", "N/A"))
-            lines.append(f"     * nTop Optimization : {mode_label} (stage: {stage_str})")
+            vol_frac = (
+                ntop_out.get("achieved_volume_fraction")
+                or ntop_out.get("target_volume_fraction")
+                or ntop_in.get("volume_fraction")
+                or ntop_in.get("target_volume_fraction", "N/A")
+            )
+            lines.append(f"     * {engine_label} Optimization : {mode_label} (stage: {stage_str})")
             lines.append(f"       Volume Fraction   : {vol_frac} | Input: {ntop_out.get('input_file', 'N/A')}")
+            if ntop_out.get("optimized_stl_path") or ntop_out.get("output_file"):
+                lines.append(f"       Optimized STL     : {ntop_out.get('optimized_stl_path') or ntop_out.get('output_file')}")
+            if ntop_out.get("final_compliance") is not None:
+                lines.append(
+                    f"       Compliance        : {_format_num(ntop_out.get('final_compliance'))} | "
+                    f"Termination: {ntop_out.get('termination_reason', 'N/A')}"
+                )
         if fea_out:
             lines.append(f"     * FEA Validation    : {fea_out.get('engine', 'SfePy FEA')} ({fea_out.get('status', 'unknown')})")
             lines.append(f"       Model Evaluated   : {fea_out.get('model_evaluated', 'N/A')}")
@@ -527,3 +533,38 @@ def format_pipeline_summary(state: Dict[str, Any]) -> str:
             lines.append(f"   - [WARNING] {w}")
 
     return "\n".join(lines)
+
+
+class PipelineState:
+    """Lightweight singleton state holder for standalone tool invocations."""
+
+    def __init__(
+        self,
+        cad_path: str = "models/endcap_tool.step",
+        mode: str = "full",
+        target_volfrac: float = 0.35,
+    ) -> None:
+        self.cad_path = cad_path
+        self.mode = mode
+        self.target_volfrac = target_volfrac
+
+
+_CURRENT_STATE: Optional[PipelineState] = None
+
+
+def get_current_pipeline_state() -> PipelineState:
+    global _CURRENT_STATE
+    if _CURRENT_STATE is None:
+        _CURRENT_STATE = PipelineState()
+    return _CURRENT_STATE
+
+
+def reset_pipeline_state(
+    cad_path: str = "models/endcap_tool.step",
+    mode: str = "full",
+    target_volfrac: float = 0.35,
+    **_: Any,
+) -> PipelineState:
+    global _CURRENT_STATE
+    _CURRENT_STATE = PipelineState(cad_path=cad_path, mode=mode, target_volfrac=target_volfrac)
+    return _CURRENT_STATE

@@ -29,6 +29,7 @@ from .tools.cad import load_cad_model
 from .tools.fea import run_fea_analysis
 from .tools.ntop import run_ntop_topology_optimization
 from .tools.orientation import auto_orient_stl
+from .tools.pymoto_optimizer import run_pymoto_topology_optimization
 from .tools.slicer import slice_stl_to_gcode
 
 
@@ -90,11 +91,12 @@ def make_retryable_tool(tool: BaseTool, max_retries: int = 3) -> BaseTool:
 def get_manufacturing_tools(max_retries: int = 3) -> List[BaseTool]:
     """Returns the manufacturing pipeline tools wrapped with retry support."""
     raw_tools = [
-        load_cad_model,                  # Stage 1: CAD Ingest (STEP/DXF/STL)
-        run_fea_analysis,                # Stage 2: FEA Structural Analysis (SfePy + Gmsh)
-        run_ntop_topology_optimization,  # Stage 3: nTop Optimization (Mocked)
-        auto_orient_stl,                 # Stage 4: CAD to STL & Auto-Orientation
-        slice_stl_to_gcode,              # Stage 5: Headless Slicing -> G-Code
+        load_cad_model,                      # Stage 1: CAD Ingest (STEP/DXF/STL)
+        run_pymoto_topology_optimization,    # Stage 2: pyMOTO 3D Topology Optimization
+        run_fea_analysis,                    # Stage 3: SfePy + Gmsh FEA Validation
+        auto_orient_stl,                     # Stage 4: Build Orientation Optimization
+        slice_stl_to_gcode,                  # Stage 5: Headless & Geometric Slicing -> G-Code
+        run_ntop_topology_optimization,      # Legacy mock adapter retained for test compatibility
     ]
     return [make_retryable_tool(t, max_retries=max_retries) for t in raw_tools]
 

@@ -1,0 +1,21 @@
+{
+  "formulation": "thermal_compliance",
+  "material_model": "SIMP",
+  "optimizer": "OC",
+  "simp_penalty": 3.0,
+  "use_continuation": false,
+  "continuation_steps": 1,
+  "filter_type": "active_domain",
+  "filter_radius": 4.5,
+  "voxel_size": 3.0,
+  "target_volfrac": 0.30,
+  "applied_load_n": 100.0,
+  "material_name": "AlSi10Mg",
+  "e_modulus": 70000.0,
+  "poisson_ratio": 0.33,
+  "yield_strength": 240.0,
+  "thermal_conductivity": 130.0,
+  "max_solver_iterations": 25,
+  "move_limit": 0.1,
+  "convergence_tol": 0.0001
+}

@@ -68,10 +68,11 @@ def load_or_convert_to_mesh(filepath: str) -> Tuple[trimesh.Trimesh, str]:
             elif isinstance(loaded, trimesh.Trimesh):
                 mesh = loaded
             else:
-                raise ValueError("Could not extract mesh from STEP via cascadio")
-        except Exception:
-            TerminalLogger.info("Synthesizing solid design space envelope mesh from STEP boundary definition...")
-            mesh = trimesh.creation.box(extents=[120.0, 60.0, 25.0])
+                raise RuntimeError(f"Could not extract triangular surface mesh from STEP '{resolved_path}'.")
+        except Exception as step_err:
+            raise RuntimeError(
+                f"Failed to convert STEP '{resolved_path}' to surface STL without fabricating fallback geometry: {step_err}"
+            ) from step_err
 
         if np.max(mesh.extents) < 1.0:
             mesh.apply_scale(1000.0)
@@ -167,6 +168,28 @@ def compute_optimal_orientation(
                 "optimization_score": round(score, 3),
             }
 
+    # Verify original identity resting orientation doesn't already have strictly better Z-height with non-zero base stability
+    orig_z_min = float(np.min(mesh.vertices[:, 2]))
+    orig_z_h = float(np.max(mesh.vertices[:, 2])) - orig_z_min
+    if best_metrics and best_metrics["oriented_z_height_mm"] > orig_z_h + 0.25:
+        on_orig_bed = (mesh.triangles_center[:, 2] <= orig_z_min + 0.2) & (mesh.face_normals[:, 2] < -0.9)
+        orig_bed_area = float(np.sum(mesh.area_faces[on_orig_bed]))
+        if orig_bed_area > 0.0:
+            x_mid_0 = float(np.min(mesh.vertices[:, 0]) + np.max(mesh.vertices[:, 0])) / 2.0
+            y_mid_0 = float(np.min(mesh.vertices[:, 1]) + np.max(mesh.vertices[:, 1])) / 2.0
+            is_not_bed_0 = mesh.triangles_center[:, 2] > (orig_z_min + 0.1)
+            ov_0 = float(np.sum(mesh.area_faces[(mesh.face_normals[:, 2] < critical_nz) & is_not_bed_0]))
+            ov_ratio_0 = ov_0 / max(float(mesh.area), 1e-4)
+            best_transform = trimesh.transformations.translation_matrix([-x_mid_0, -y_mid_0, -orig_z_min])
+            best_metrics = {
+                "base_facet_area_mm2": round(orig_bed_area, 2),
+                "oriented_z_height_mm": round(orig_z_h, 2),
+                "estimated_overhang_area_mm2": round(ov_0, 2),
+                "overhang_ratio_pct": round(ov_ratio_0 * 100, 1),
+                "optimization_score": round(orig_bed_area / (max(orig_z_h, 1e-4) * (1.0 + 3.0 * ov_ratio_0)), 3),
+                "preserved_baseline_z_orientation": True,
+            }
+
     return best_transform, best_metrics
 
 
@@ -196,8 +219,9 @@ def auto_orient_stl(
         or input_file
         or cad_filepath
         or model_filepath
-        or "models/sample_bracket.step"
     )
+    if not raw_path or not str(raw_path).strip():
+        return {"status": "error", "message": "Missing input STL/CAD path (no silent default model substituted)."}
     target_path = raw_path
     if not os.path.exists(target_path):
         candidate = os.path.join("models", raw_path)
@@ -237,7 +261,11 @@ def auto_orient_stl(
 
         oriented_extents = oriented_mesh.extents.tolist()
         oriented_z_height = round(float(oriented_extents[2]), 2)
-        z_reduction_pct = round(((original_z_height - oriented_z_height) / max(original_z_height, 1e-4)) * 100, 1)
+        z_delta_mm = round(oriented_z_height - original_z_height, 2)
+        z_reduced = bool(oriented_z_height < original_z_height - 1e-4)
+        raw_reduction_pct = ((original_z_height - oriented_z_height) / max(original_z_height, 1e-4)) * 100.0
+        z_reduction_pct = round(max(0.0, raw_reduction_pct), 1)
+        z_change_pct = round(raw_reduction_pct, 1)
 
         result = {
             "status": "success",
@@ -248,14 +276,22 @@ def auto_orient_stl(
             "oriented_dimensions_xyz_mm": [round(v, 2) for v in oriented_extents],
             "original_z_height_mm": original_z_height,
             "minimized_z_height_mm": oriented_z_height,
+            "z_height_delta_mm": z_delta_mm,
+            "z_height_reduced": z_reduced,
             "z_height_reduction_pct": z_reduction_pct,
+            "z_height_change_pct": z_change_pct,
             "metrics": metrics,
             "transformation_matrix": transform_mat.tolist(),
         }
 
+        status_phrase = (
+            f"{z_reduction_pct}% Z-height reduction"
+            if z_reduced
+            else ("unchanged Z-height" if abs(z_delta_mm) <= 0.05 else f"Z-height increased by {abs(z_delta_mm)}mm (no Z reduction claimed)")
+        )
         TerminalLogger.info(
             f"Auto-Orientation complete: Z-height {original_z_height}mm -> {oriented_z_height}mm "
-            f"({z_reduction_pct}% reduction). Exported to '{out_dest}'."
+            f"({status_phrase}). Exported to '{out_dest}'."
         )
         return result
 

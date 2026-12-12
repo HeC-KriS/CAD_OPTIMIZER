@@ -33,9 +33,16 @@ from .models import (
     StressResult,
     TopologyOptimizerAdapter,
 )
-from .pipeline import FEAPipeline
-
 __version__ = "0.2.0"
+
+
+def __getattr__(name: str):
+    """Lazily load heavy solver orchestrators only when requested."""
+    if name == "FEAPipeline":
+        from .pipeline import FEAPipeline
+
+        return FEAPipeline
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "AnalysisRequest",

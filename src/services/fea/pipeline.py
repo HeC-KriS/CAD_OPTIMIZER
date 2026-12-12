@@ -1,10 +1,12 @@
 """High-level SfePy FEA Pipeline Orchestrator."""
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from .config import AnalysisRequest
 from .geometry import load_and_validate_geometry
@@ -18,6 +20,41 @@ from .sfepy_problem_builder import SfePyProblemBuilder
 from .solver import SfePySolverRunner
 
 logger = logging.getLogger(__name__)
+
+
+def compute_fea_file_sha256(path: Path) -> Optional[str]:
+    """Computes deterministic SHA-256 hash of input STL/CAD geometry file."""
+    p = Path(path)
+    if not p.exists():
+        return None
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_fea_config_fingerprint(
+    request: AnalysisRequest,
+    geometry_sha256: Optional[str] = None,
+) -> str:
+    """Computes deterministic SHA-256 fingerprint of FEA geometry hash + full solver/BC/mesh/material config."""
+    payload: Dict[str, Any] = {
+        "geometry_sha256": geometry_sha256 or compute_fea_file_sha256(request.input_model_path),
+        "material": request.material,
+        "material_override": request.material_override.model_dump() if request.material_override else None,
+        "analysis_type": request.analysis_type.value,
+        "boundary_conditions": request.boundary_conditions.model_dump(),
+        "loads": [ld.model_dump() for ld in request.loads],
+        "mesh_settings": request.mesh_settings.model_dump(),
+        "solver_settings": request.solver_settings.model_dump(),
+        "safety_criteria": request.safety_criteria.model_dump(),
+    }
+    encoded = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 class FEAPipeline:
@@ -47,9 +84,13 @@ class FEAPipeline:
         job_dir = Path(request.output_dir) / request.job_id
         job_dir.mkdir(parents=True, exist_ok=True)
 
+        geom_sha = compute_fea_file_sha256(request.input_model_path)
+        cfg_fp = compute_fea_config_fingerprint(request, geometry_sha256=geom_sha)
         res = FEAResult(
             job_id=request.job_id,
             input_model_path=str(request.input_model_path),
+            geometry_sha256=geom_sha,
+            config_fingerprint=cfg_fp,
             material_name=mat.name,
             analysis_type=request.analysis_type.value,
         )
