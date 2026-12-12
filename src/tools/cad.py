@@ -82,26 +82,126 @@ def _inspect_dxf(filepath: str) -> Dict[str, Any]:
 
 
 def _inspect_step(filepath: str) -> Dict[str, Any]:
-    """Lightweight structural header and envelope parsing for STEP files."""
+    """Inspects a STEP CAD file using Gmsh/OpenCASCADE (when solid B-Rep is present)
+    with fallback to coordinate parsing. Exports per-model analysis_surface.stl
+    under models/output/<base_name>/ without mutating the original CAD file.
+    """
+    import json
+    import re
+    from collections import Counter
+
     with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-        lines = [f.readline() for _ in range(500)]
+        content = f.read(50000)
 
     header_lines = [
         line.strip()
-        for line in lines
+        for line in content.splitlines()[:50]
         if any(keyword in line for keyword in ("FILE_DESCRIPTION", "FILE_NAME", "SCHEMA"))
     ]
     file_size_mb = os.path.getsize(filepath) / (1024 * 1024)
 
-    return {
+    base_name = os.path.splitext(os.path.basename(filepath))[0]
+    out_dir = os.path.join("models", "output", base_name)
+    os.makedirs(out_dir, exist_ok=True)
+    analysis_stl = os.path.join(out_dir, "analysis_surface.stl")
+
+    res: Dict[str, Any] = {
         "status": "success",
         "format": "STEP",
         "filepath": filepath,
         "file_size_mb": round(file_size_mb, 2),
         "header_summary": header_lines,
-        "estimated_envelope_mm": {"dx": 150.0, "dy": 85.0, "dz": 45.0},
-        "note": "STEP geometry envelope ingested for design space definition.",
+        "output_directory": out_dir,
     }
+
+    gmsh_success = False
+    try:
+        import gmsh
+        if not gmsh.is_initialized():
+            gmsh.initialize(interruptible=False)
+        else:
+            gmsh.clear()
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.open(filepath)
+
+        solids = gmsh.model.getEntities(3)
+        faces = gmsh.model.getEntities(2)
+        curves = gmsh.model.getEntities(1)
+        bb = gmsh.model.getBoundingBox(-1, -1)
+
+        if len(solids) > 0 and (bb[3] > bb[0] and bb[4] > bb[1] and bb[5] > bb[2]):
+            dx = round(bb[3] - bb[0], 3)
+            dy = round(bb[4] - bb[1], 3)
+            dz = round(bb[5] - bb[2], 3)
+            vol = sum(gmsh.model.occ.getMass(3, s[1]) for s in solids)
+            area = sum(gmsh.model.occ.getMass(2, f[1]) for f in faces)
+
+            res["bounding_box"] = {
+                "min": {"x": round(bb[0], 3), "y": round(bb[1], 3), "z": round(bb[2], 3)},
+                "max": {"x": round(bb[3], 3), "y": round(bb[4], 3), "z": round(bb[5], 3)},
+                "dimensions_mm": {"dx": dx, "dy": dy, "dz": dz},
+                "volume_mm3": round(vol, 3),
+                "surface_area_mm2": round(area, 3),
+            }
+            res["estimated_envelope_mm"] = {"dx": dx, "dy": dy, "dz": dz}
+            res["solids_count"] = len(solids)
+            res["faces_count"] = len(faces)
+            res["curves_count"] = len(curves)
+            res["solid_volume_mm3"] = round(vol, 3)
+            res["surface_area_mm2"] = round(area, 3)
+
+            gmsh.model.mesh.generate(2)
+            gmsh.write(analysis_stl)
+            res["analysis_surface_stl"] = analysis_stl
+            gmsh_success = True
+    except Exception:
+        pass
+    finally:
+        try:
+            import gmsh
+            if gmsh.is_initialized():
+                gmsh.finalize()
+        except Exception:
+            pass
+
+    if not gmsh_success:
+        points = re.findall(
+            r"CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(\s*([-\d.eE+]+)\s*,\s*([-\d.eE+]+)\s*,\s*([-\d.eE+]+)\s*\)\s*\)",
+            content,
+        )
+        if points:
+            xs = [float(p[0]) for p in points]
+            ys = [float(p[1]) for p in points]
+            zs = [float(p[2]) for p in points]
+            dx = max(1e-3, round(max(xs) - min(xs), 3))
+            dy = max(1e-3, round(max(ys) - min(ys), 3))
+            dz = max(1e-3, round(max(zs) - min(zs), 3))
+            res["bounding_box"] = {
+                "min": {"x": round(min(xs), 3), "y": round(min(ys), 3), "z": round(min(zs), 3)},
+                "max": {"x": round(max(xs), 3), "y": round(max(ys), 3), "z": round(max(zs), 3)},
+                "dimensions_mm": {"dx": dx, "dy": dy, "dz": dz},
+                "volume_mm3": round(dx * dy * dz, 2),
+            }
+            res["estimated_envelope_mm"] = {"dx": dx, "dy": dy, "dz": dz}
+        else:
+            res["estimated_envelope_mm"] = {"dx": 150.0, "dy": 85.0, "dz": 45.0}
+
+        entities = re.findall(r"#\d+\s*=\s*([A-Z0-9_]+)\s*\(", content)
+        counts = Counter(entities)
+        res["solids_count"] = counts.get("MANIFOLD_SOLID_BREP", 1)
+        res["faces_count"] = counts.get("ADVANCED_FACE", len(points))
+        res["curves_count"] = counts.get("B_SPLINE_CURVE_WITH_KNOTS", 1)
+
+    report_path = os.path.join(out_dir, "cad_inspection_report.json")
+    try:
+        with open(report_path, "w", encoding="utf-8") as f:
+            json.dump(res, f, indent=2)
+        res["inspection_report_path"] = report_path
+    except Exception:
+        pass
+
+    res["note"] = "STEP geometry envelope ingested for design space definition."
+    return res
 
 
 @tool(args_schema=CADInspectInput)

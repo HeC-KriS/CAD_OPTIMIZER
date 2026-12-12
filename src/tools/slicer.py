@@ -11,7 +11,7 @@ import os
 import shutil
 import subprocess
 import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import trimesh
@@ -50,6 +50,18 @@ class HeadlessSlicerInput(BaseModel):
     extra_args: Optional[List[str]] = Field(
         default=None,
         description="Optional additional CLI arguments to pass directly to PrusaSlicer.",
+    )
+    material: Optional[str] = Field(
+        default=None,
+        description="Optional material key to check FDM manufacturing process compatibility.",
+    )
+    fea_passed: Optional[bool] = Field(
+        default=None,
+        description="Optional structural FEA acceptance flag; False blocks production G-code.",
+    )
+    allow_experimental_preview: bool = Field(
+        default=False,
+        description="When True, allows non-production preview slicing despite rejection or metal mismatch.",
     )
 
 
@@ -363,6 +375,53 @@ def generate_geometric_gcode(
     }
 
 
+def check_slicer_material_compatibility(
+    material: Optional[str] = None,
+    fea_passed: Optional[bool] = None,
+    allow_experimental_preview: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Checks acceptance & material-process gate BEFORE slicing.
+
+    Returns (blocking_error_dict_or_None, non_production_warnings).
+    """
+    from src.common.constants import NON_FDM_MATERIALS
+
+    non_prod_warnings: List[str] = []
+    if fea_passed is False:
+        if not allow_experimental_preview:
+            return (
+                {
+                    "status": "rejected",
+                    "production_approved": False,
+                    "message": "BLOCKED BY ACCEPTANCE GATE: Structural validation failed; design is rejected for production slicing.",
+                },
+                non_prod_warnings,
+            )
+        non_prod_warnings.append("NON_PRODUCTION_PREVIEW: Structural FEA validation failed.")
+
+    if material and material.strip().lower() in NON_FDM_MATERIALS:
+        if not allow_experimental_preview:
+            return (
+                {
+                    "status": "blocked_process_mismatch",
+                    "production_approved": False,
+                    "material": material.strip().lower(),
+                    "recommended_processes": ["cnc_machining_5axis", "cnc_mill_turn", "metal_lpbf_dmls"],
+                    "recommended_process": "cnc_machining_5axis",
+                    "message": (
+                        f"BLOCKED PROCESS MISMATCH: Material '{material}' requires CNC machining or metal AM; "
+                        "polymer FDM slicing is blocked for production."
+                    ),
+                },
+                non_prod_warnings,
+            )
+        non_prod_warnings.append(
+            f"NON_PRODUCTION_PREVIEW: Polymer FDM G-code generated only as preview for metal '{material}'."
+        )
+
+    return None, non_prod_warnings
+
+
 @tool(args_schema=HeadlessSlicerInput)
 def slice_stl_to_gcode(
     stl_filepath: Optional[str] = None,
@@ -376,13 +435,25 @@ def slice_stl_to_gcode(
     layer_height_mm: Optional[float] = 0.2,
     fill_density: Optional[Union[str, float, int]] = "20%",
     extra_args: Optional[List[str]] = None,
+    material: Optional[str] = None,
+    fea_passed: Optional[bool] = None,
+    allow_experimental_preview: bool = False,
 ) -> Dict[str, Any]:
     """Executes slicing on the provided STL file, generating machine-ready G-code.
 
+    Enforces structural acceptance & material-process compatibility when provided.
     Prioritizes native PrusaSlicer CLI if present; seamlessly executes the built-in
     high-precision geometric slicing engine to generate accurate layer contours,
     perimeters, and infill.
     """
+    blocked_res, non_prod_warnings = check_slicer_material_compatibility(
+        material=material,
+        fea_passed=fea_passed,
+        allow_experimental_preview=allow_experimental_preview,
+    )
+    if blocked_res is not None:
+        return blocked_res
+
     if isinstance(fill_density, (int, float)):
         fill_density = f"{int(fill_density * 100 if fill_density <= 1.0 else fill_density)}%"
     elif fill_density is None:
@@ -394,8 +465,9 @@ def slice_stl_to_gcode(
         or file_path
         or input_path
         or input_file
-        or "models/test_primitive_oriented.stl"
     )
+    if not raw_path or not str(raw_path).strip():
+        return {"status": "error", "message": "Missing input STL filepath (no default model substituted)."}
     resolved_stl = raw_path
     if not os.path.exists(resolved_stl):
         candidate = os.path.join("models", raw_path)
@@ -470,12 +542,17 @@ def slice_stl_to_gcode(
         f"(Layer height: {layer_height_mm}mm, Infill: {fill_density})..."
     )
     try:
-        return generate_geometric_gcode(
+        res = generate_geometric_gcode(
             stl_filepath=resolved_stl,
             output_gcode_path=output_gcode_path,
             layer_height_mm=layer_height_mm or 0.2,
             fill_density=fill_density or "20%",
         )
+        if non_prod_warnings:
+            res["production_approved"] = False
+            res["experimental_preview_only"] = True
+            res["warnings"] = non_prod_warnings
+        return res
     except Exception as exc:
         TerminalLogger.error(f"Geometric slicing engine error: {exc}")
         return {"status": "error", "message": f"Slicing failed: {exc}"}

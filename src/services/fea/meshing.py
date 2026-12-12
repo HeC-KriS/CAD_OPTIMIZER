@@ -149,10 +149,27 @@ def generate_tetrahedral_mesh(
         gmsh.model.add("fea_volume")
         gmsh.merge(str(stl_path))
 
-        # Classify surfaces and build geometric volume
-        angle = 20.0
-        gmsh.model.mesh.classifySurfaces(math.radians(angle), True, True, math.radians(180.0))
-        gmsh.model.mesh.createGeometry()
+        # Classify surfaces and build geometric volume (preserve 20 deg primary path,
+        # falling back to relaxed feature-edge angles only if organic STL curvature fails parametrization).
+        classified_ok = False
+        last_classify_err: Optional[Exception] = None
+        for angle in (20.0, 25.0, 35.0, 45.0):
+            try:
+                if angle > 20.0:
+                    gmsh.clear()
+                    gmsh.option.setNumber("General.Terminal", 0)
+                    gmsh.model.add("fea_volume")
+                    gmsh.merge(str(stl_path))
+                gmsh.model.mesh.classifySurfaces(math.radians(angle), True, True, math.radians(180.0))
+                gmsh.model.mesh.createGeometry()
+                classified_ok = True
+                if angle > 20.0:
+                    logger.info("Gmsh surface classification succeeded at fallback angle=%.1f deg.", angle)
+                break
+            except Exception as cls_err:
+                last_classify_err = cls_err
+        if not classified_ok and last_classify_err is not None:
+            raise last_classify_err
 
         surfs = gmsh.model.getEntities(2)
         if not surfs:
@@ -163,10 +180,19 @@ def generate_tetrahedral_mesh(
         gmsh.model.geo.addVolume([loop])
         gmsh.model.geo.synchronize()
 
-        # Mesh sizing
-        gmsh.option.setNumber("Mesh.CharacteristicLengthMin", settings.min_element_size)
-        gmsh.option.setNumber("Mesh.CharacteristicLengthMax", settings.max_element_size)
+        # Mesh sizing & deterministic Gmsh seed so identical STL+config yield identical mesh topology
+        eff_min = float(settings.min_element_size)
+        eff_max = float(settings.max_element_size)
+        if settings.target_element_size > 0 and eff_max == 8.0 and eff_min == 0.5:
+            eff_min = max(0.4, round(float(settings.target_element_size) * 0.45, 4))
+            eff_max = min(8.0, max(eff_min + 0.1, round(float(settings.target_element_size) * 1.45, 4)))
+        gmsh.option.setNumber("Mesh.CharacteristicLengthMin", eff_min)
+        gmsh.option.setNumber("Mesh.CharacteristicLengthMax", eff_max)
         gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 1)
+        try:
+            gmsh.option.setNumber("Mesh.RandomSeed", 42)
+        except Exception:
+            pass
 
         # Generate 3D tets
         gmsh.model.mesh.generate(3)

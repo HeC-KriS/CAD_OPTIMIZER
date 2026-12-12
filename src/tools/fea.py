@@ -72,35 +72,39 @@ class FEAAnalysisInput(BaseModel):
     filepath: Optional[str] = Field(default=None, description="Alias for model_filepath.")
     file_path: Optional[str] = Field(default=None, description="Alias for model_filepath.")
     material: Optional[MaterialEnum] = Field(
-        default="aluminium_6061_t6",
+        default=None,
         description=(
-            "Material key: 'aluminium_6061_t6', 'steel_1045', 'titanium_ti6al4v', "
-            "'stainless_304', 'pla', 'petg', 'abs', 'nylon'. Default: 'aluminium_6061_t6'."
+            "Required material key: 'aluminium_6061_t6', 'steel_1045', 'titanium_ti6al4v', "
+            "'stainless_304', 'pla', 'petg', 'abs', 'nylon'. Must be specified explicitly."
         ),
     )
     load_magnitude_n: Optional[float] = Field(
         default=None,
-        description="Magnitude of applied operational force in Newtons (N). Parse from user query; ask only if missing.",
+        description="Required magnitude of applied operational force in Newtons (N).",
     )
     applied_load_n: Optional[float] = Field(
         default=None,
         description="Alias for load_magnitude_n.",
     )
     load_direction: Optional[List[float]] = Field(
-        default=[0.0, 0.0, -1.0],
-        description="3D unit direction vector [dx, dy, dz] (e.g. downward is [0, 0, -1], upward is [0, 0, 1], horizontal +X is [1, 0, 0], lateral +Y is [0, 1, 0]). Parse from user query.",
+        default=None,
+        description="Required 3D direction vector [dx, dy, dz] (e.g. downward is [0, 0, -1]).",
     )
     load_target_face: Optional[FaceEnum] = Field(
         default=None,
-        description="Exact 3D face to apply load: 'top_face' (+Z), 'bottom_face' (-Z), 'left_face' (-X), 'right_face' (+X), 'front_face' (-Y), 'back_face' (+Y), or 'outer_surface'. Parse from user query; ask only if missing or ambiguous.",
+        description="Required loaded face: 'top_face' (+Z), 'bottom_face' (-Z), 'left_face' (-X), 'right_face' (+X), 'front_face' (-Y), 'back_face' (+Y), or 'outer_surface'.",
     )
     fixed_support_face: Optional[FaceEnum] = Field(
         default=None,
-        description="Exact 3D face for fixed rigid clamp: 'bottom_face' (-Z), 'top_face' (+Z), 'left_face' (-X), 'right_face' (+X), 'front_face' (-Y), 'back_face' (+Y). Parse from user query; ask only if missing.",
+        description="Required fixed support face: 'bottom_face' (-Z), 'top_face' (+Z), 'left_face' (-X), 'right_face' (+X), 'front_face' (-Y), 'back_face' (+Y).",
     )
     target_fos: Optional[float] = Field(
-        default=1.5,
-        description="Target Factor of Safety (FoS) threshold required to pass. Default: 1.5.",
+        default=None,
+        description="Required Factor of Safety (FoS) threshold.",
+    )
+    conditions_assumed: bool = Field(
+        default=False,
+        description="Set True when operating conditions are provisional assumptions rather than verified specs.",
     )
     element_size: Optional[float] = Field(
         default=2.5,
@@ -121,18 +125,70 @@ class FEAAnalysisInput(BaseModel):
     )
 
 
+def validate_fea_boundary_conditions(
+    *,
+    load_magnitude_n: Optional[float],
+    load_direction: Optional[List[float]],
+    load_target_face: Optional[str],
+    fixed_support_face: Optional[str],
+    material: Optional[str],
+    target_fos: Optional[float],
+    conditions_assumed: bool = False,
+) -> Dict[str, Any]:
+    """Strictly validates all 6 named FEA fields without silently filling defaults or swapping faces."""
+    from src.services.fea.materials import MATERIAL_LIBRARY
+
+    errors: List[str] = []
+    if material is None or not str(material).strip():
+        errors.append("material")
+    elif str(material).strip().lower() not in MATERIAL_LIBRARY:
+        errors.append(f"material (unknown '{material}')")
+
+    if load_magnitude_n is None or not math.isfinite(float(load_magnitude_n)) or float(load_magnitude_n) <= 0.0:
+        errors.append("load_magnitude_n (> 0 N)")
+
+    norm_dir: Optional[List[float]] = None
+    if load_direction is None or not isinstance(load_direction, (list, tuple)) or len(load_direction) != 3:
+        errors.append("load_direction ([dx, dy, dz])")
+    else:
+        vec = [float(v) for v in load_direction]
+        nrm = math.sqrt(sum(v * v for v in vec))
+        if not math.isfinite(nrm) or nrm <= 1e-9:
+            errors.append("load_direction (non-zero vector)")
+        else:
+            norm_dir = [round(v / nrm, 6) for v in vec]
+
+    if not load_target_face or not str(load_target_face).strip():
+        errors.append("load_target_face")
+    if not fixed_support_face or not str(fixed_support_face).strip():
+        errors.append("fixed_support_face")
+    if load_target_face and fixed_support_face and str(load_target_face).strip().lower() == str(fixed_support_face).strip().lower():
+        errors.append("load_target_face != fixed_support_face (load and fixed support cannot collapse to identical face selector)")
+
+    if target_fos is None or not math.isfinite(float(target_fos)) or float(target_fos) <= 0.0:
+        errors.append("target_fos (> 0)")
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "normalized_direction": norm_dir,
+        "validation_mode": "PROVISIONAL_ASSUMED" if conditions_assumed else "VERIFIED_EXPLICIT_INPUTS",
+    }
+
+
 @tool(args_schema=FEAAnalysisInput)
 def run_fea_analysis(
     model_filepath: Optional[str] = None,
     filepath: Optional[str] = None,
     file_path: Optional[str] = None,
-    material: Optional[MaterialEnum] = "aluminium_6061_t6",
+    material: Optional[MaterialEnum] = None,
     load_magnitude_n: Optional[float] = None,
     applied_load_n: Optional[float] = None,
     load_direction: Optional[List[float]] = None,
     load_target_face: Optional[FaceEnum] = None,
     fixed_support_face: Optional[FaceEnum] = None,
-    target_fos: Optional[float] = 1.5,
+    target_fos: Optional[float] = None,
+    conditions_assumed: bool = False,
     element_size: Optional[float] = 2.5,
     yield_strength_mpa: Optional[float] = None,
     iteration: Optional[int] = 1,
@@ -142,9 +198,15 @@ def run_fea_analysis(
 
     Solves 3D linear static elasticity (Hooke's law), calculates nodal displacements,
     evaluates von Mises stress fields, and computes the Factor of Safety (FoS).
-    Used in the closed-loop optimization cycle to verify structural compliance.
+    Requires all 6 explicit engineering boundary condition fields without guessing defaults.
     """
-    raw_path = model_filepath or filepath or file_path or "examples/endcap/endcap.stl"
+    raw_path = model_filepath or filepath or file_path
+    if not raw_path or not str(raw_path).strip():
+        return {
+            "status": "error",
+            "message": "Missing required 'model_filepath' (no default CAD model substituted).",
+            "retryable": False,
+        }
     resolved_path = raw_path
 
     # Check candidates if path does not exist verbatim
@@ -173,41 +235,37 @@ def run_fea_analysis(
         _, intermediate_stl = load_or_convert_to_mesh(resolved_path)
         input_for_fea = intermediate_stl
 
-    # Validate required boundary conditions
-    if (load_magnitude_n is None and applied_load_n is None) or not load_target_face or not fixed_support_face:
-        missing = []
-        if load_magnitude_n is None and applied_load_n is None:
-            missing.append("load_magnitude_n (force in Newtons)")
-        if not load_target_face:
-            missing.append("load_target_face (e.g. 'top_face')")
-        if not fixed_support_face:
-            missing.append("fixed_support_face (e.g. 'bottom_face')")
+    # Validate ALL 6 named engineering boundary condition fields strictly before FEA
+    eff_load_n = load_magnitude_n if load_magnitude_n is not None else applied_load_n
+    bc_check = validate_fea_boundary_conditions(
+        load_magnitude_n=eff_load_n,
+        load_direction=load_direction,
+        load_target_face=load_target_face,
+        fixed_support_face=fixed_support_face,
+        material=material,
+        target_fos=target_fos,
+        conditions_assumed=conditions_assumed,
+    )
+    if not bc_check["valid"]:
         return {
             "status": "error",
             "message": (
-                f"Missing required boundary condition(s): {', '.join(missing)}. "
-                "DO NOT call run_fea_analysis with null/None values or guess values! "
-                "You MUST ask the user directly in your response message to specify: "
-                "1) Load magnitude in Newtons (N) and direction, "
-                "2) Loaded face (top_face, bottom_face, left_face, right_face, front_face, back_face), "
-                "3) Fixed support face, "
-                "4) Material (e.g., aluminium_6061_t6)."
+                f"Invalid or missing required boundary condition(s): {', '.join(bc_check['errors'])}. "
+                "DO NOT call run_fea_analysis with null/None, zero, swapped, or guessed values!"
             ),
             "retryable": False,
         }
 
     iter_num = iteration or 1
     max_iter = max_iterations or 3
-    target_safety = target_fos or 1.5
-    load_val = float(load_magnitude_n if load_magnitude_n is not None else applied_load_n)
-    direction_vec = [0.0, 0.0, -1.0]
-    if isinstance(load_direction, (list, tuple)) and len(load_direction) == 3:
-        direction_vec = [float(x) for x in load_direction]
+    target_safety = float(target_fos)
+    load_val = float(eff_load_n)
+    direction_vec = bc_check["normalized_direction"]
 
     target_face = load_target_face
     support_face = fixed_support_face
     elem_size = max(float(element_size or 2.5), 1.5)
-    mat_key = material or "aluminium_6061_t6"
+    mat_key = str(material).strip().lower()
 
     job_id = f"fea_{Path(resolved_path).stem}_iter{iter_num}_{uuid.uuid4().hex[:6]}"
     output_dir = Path("output/fea_agent")
@@ -348,6 +406,9 @@ def run_fea_analysis(
             "is_good": is_good,
             "stage": f"FEA Structural Validation (Iteration {iter_num}/{max_iter})",
             "model_evaluated": resolved_path,
+            "geometry_sha256": fea_res.geometry_sha256,
+            "config_fingerprint": fea_res.config_fingerprint,
+            "validation_mode": bc_check["validation_mode"],
             "material": mat_key,
             "boundary_conditions": {
                 "material": mat_key,

@@ -21,26 +21,7 @@ from .meshing import VolumeMesh
 
 logger = logging.getLogger(__name__)
 
-# Unit conversion factors to standard: Force -> N, Stress/Pressure -> MPa, Acceleration -> mm/s^2
-_FORCE_UNITS: Dict[str, float] = {
-    "n": 1.0,
-    "newtons": 1.0,
-    "newton": 1.0,
-    "kn": 1000.0,
-    "kilonewton": 1000.0,
-    "kilonewtons": 1000.0,
-    "mn": 1e6,
-    "lbf": 4.44822,
-}
-
-_PRESSURE_UNITS: Dict[str, float] = {
-    "mpa": 1.0,
-    "pa": 1e-6,
-    "kpa": 1e-3,
-    "bar": 0.1,
-    "bars": 0.1,
-    "psi": 0.00689476,
-}
+from src.common.constants import FORCE_UNITS as _FORCE_UNITS, PRESSURE_UNITS as _PRESSURE_UNITS
 
 
 def convert_force_to_newtons(magnitude: float, unit: str) -> float:
